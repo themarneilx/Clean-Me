@@ -1,0 +1,518 @@
+#!/bin/bash
+
+set -o pipefail
+shopt -s nullglob
+
+readonly keep_versions=3
+readonly max_age_days=30
+readonly -a desktop_caches=(clean_thumbnails clean_fontconfig clean_mesa_shaders)
+readonly -a routine=("${desktop_caches[@]}" clean_npm_logs clean_yay clean_pacman)
+readonly -a menu_labels=(
+    'Exit'
+    'Routine cleanup'
+    'npm downloads'
+    'pip downloads'
+    'yay archives (keep 3 versions)'
+    'Old desktop caches'
+    'Old npm debug logs'
+    'Old Gradle build outputs'
+    'pacman archives (keep 3 versions)'
+    'Archived journal (older than 30 days)'
+    'Cache usage by folder'
+    'System storage by filesystem'
+    'yay archives (keep 0 versions)'
+    'pacman archives (keep 0 versions)'
+)
+
+have_command() {
+    command -v "$1" >/dev/null 2>&1 && return 0
+    printf '    Skipping because %s is unavailable.\n' "$1"
+    return 2
+}
+
+check_user_cache() {
+    local dir=$1 resolved mounts encoded mount
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        printf '    No cache at %q.\n' "$dir"
+        return 2
+    fi
+    if ! resolved=$(realpath -e -- "$dir") ||
+        [[ $dir != "$home_dir"/* || $resolved != "$dir" || ! -d $dir || ! -O $dir ]]; then
+        printf '    Skipping %q. Expected a user-owned cache inside your home with no symlinks.\n' "$dir"
+        return 2
+    fi
+
+    mounts=$(findmnt --raw --noheadings --output TARGET) || return 1
+    while IFS= read -r encoded; do
+        printf -v mount '%b' "$encoded"
+        if [[ $mount == "$dir" || $mount == "$dir"/* ||
+              ( $mount == "$home_dir"/* && $dir == "$mount"/* ) ]]; then
+            printf '    Skipping %q because of mount %q.\n' "$dir" "$mount"
+            return 2
+        fi
+    done <<< "$mounts"
+}
+
+file_summary() {
+    local label=$1 count bytes
+    read -r count bytes < <(awk '{ bytes += $1 } END { printf "%d %.0f\n", NR, bytes }')
+    printf '    %s %s files (%s).\n' "$label" "$count" "$(numfmt --to=iec-i --suffix=B "$bytes")"
+    [[ $count != 0 ]]
+}
+
+prune_old_files() {
+    local mode=$1 dir=$2 min_depth=$3 max_depth=$4 regex=$5 action label
+    check_user_cache "$dir" || return "$?"
+
+    if [[ $mode == preview ]]; then
+        printf '    Files last accessed and modified at least %s days ago under %q\n' "$max_age_days" "$dir"
+        label='Would remove'
+        action=(-printf '%s\n')
+    else
+        label='Removed'
+        action=(-delete -printf '%s\n')
+    fi
+
+    local statuses
+    find -P "$dir" -xdev -mindepth "$min_depth" -maxdepth "$max_depth" \
+        -regextype posix-extended -type f -uid "$EUID" -links 1 \
+        -mtime "+$((max_age_days - 1))" -atime "+$((max_age_days - 1))" \
+        -regex "$regex" "${action[@]}" |
+        file_summary "$label"
+    statuses=("${PIPESTATUS[@]}")
+    (( statuses[0] == 0 )) || return 1
+    if [[ $mode == preview ]] && (( statuses[1] != 0 )); then
+        return 2
+    fi
+}
+
+clean_thumbnails() {
+    if [[ $1 == preview ]]; then printf '\nDesktop thumbnails\n'; fi
+    prune_old_files "$1" "$cache_home/thumbnails" 2 2 \
+        '.*/(normal|large|x-large|xx-large)/[[:xdigit:]]{32}\.png'
+}
+
+clean_fontconfig() {
+    if [[ $1 == preview ]]; then printf '\nFontconfig indexes\n'; fi
+    prune_old_files "$1" "$cache_home/fontconfig" 1 1 \
+        '.*/[[:xdigit:]]{32}-[[:alnum:]]+\.cache-(reindex[0-9]+-)?[0-9]+'
+}
+
+clean_mesa_shaders() {
+    if [[ $1 == preview ]]; then
+        printf '\nMesa shader files\n'
+        printf '    Games may recompile shaders when they next run.\n'
+    fi
+    prune_old_files "$1" "$cache_home/mesa_shader_cache" 2 2 \
+        '.*/[[:xdigit:]]{2}/([[:xdigit:]]{38}|[[:xdigit:]]{62})'
+}
+
+clean_npm_logs() {
+    if [[ $1 == preview ]]; then printf '\nnpm debug logs\n'; fi
+    prune_old_files "$1" "$npm_cache/_logs" 1 1 \
+        '.*/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}_[0-9]{2}_[0-9]{2}_[0-9]{3}Z-debug-[0-9]+\.log'
+}
+
+clean_gradle() {
+    if [[ $1 == preview ]]; then printf '\nGradle build outputs\n'; fi
+    prune_old_files "$1" "$gradle_home/caches/build-cache-1" 1 1 '.*/[[:xdigit:]]{32}'
+}
+
+show_directory_size() {
+    local size
+    size=$(du -shx -- "$1") || return 1
+    printf '    Estimated disk use %s for %q.\n' "${size%%$'\t'*}" "$1"
+}
+
+show_cache_usage() {
+    local entry
+    printf '\nDisk use by folder under %q\n' "$cache_home"
+    check_user_cache "$cache_home"
+    case $? in
+        0) ;;
+        2) return 0 ;;
+        *) return 1 ;;
+    esac
+    du -P -x -h --max-depth=1 --null -- "$cache_home" | sort -zhr |
+        while IFS= read -r -d '' entry; do
+            printf '    %6s  %q\n' "${entry%%$'\t'*}" "${entry#*$'\t'}"
+        done
+}
+
+usage_bar() {
+    local percent=$((10#$1)) width=$2 filled filled_bar free_bar
+    if (( percent > 100 )); then percent=100; fi
+    filled=$((percent * width / 100))
+    printf -v filled_bar '%*s' "$filled" ''
+    printf -v free_bar '%*s' "$((width - filled))" ''
+    printf '[%s%s]' "${filled_bar// /#}" "${free_bar// /-}"
+}
+
+show_system_storage() {
+    local usage line percent mount
+    local format='[[:blank:]]([0-9]+)%[[:blank:]]+(/.*)$'
+    printf '\nSystem storage by filesystem\n\n'
+    usage=$(LC_ALL=C df -h -l -x tmpfs -x devtmpfs -x efivarfs \
+        --output=source,size,used,avail,pcent,target) || return 1
+    printf '%s\n\n' "$usage"
+    while IFS= read -r line; do
+        if [[ $line =~ $format ]]; then
+            percent=${BASH_REMATCH[1]}
+            mount=${BASH_REMATCH[2]}
+            printf '  %s  %3s%%  %s\n' "$(usage_bar "$percent" 24)" "$percent" "$mount"
+        fi
+    done <<< "$usage"
+}
+
+clean_npm() {
+    local mode=$1 dir="$npm_cache/_cacache"
+    if [[ $mode == preview ]]; then printf '\nnpm download cache\n'; fi
+    have_command npm || return "$?"
+    check_user_cache "$dir" || return "$?"
+
+    if [[ $mode == preview ]]; then
+        show_directory_size "$dir" || return 1
+        printf '    npm may need to download packages again for future installs.\n'
+    else
+        npm --cache "$npm_cache" --logs-max=0 --timing=false --no-update-notifier \
+            cache clean --force || return 1
+        printf '    Cleared the download cache at %q.\n' "$dir"
+    fi
+}
+
+clean_pip() {
+    local mode=$1 subdir
+    local -a directories=()
+    if [[ $mode == preview ]]; then printf '\npip download cache\n'; fi
+    have_command python3 || return "$?"
+    if ! python3 -I -m pip --version >/dev/null 2>&1; then
+        printf '    Skipping because pip is unavailable.\n'
+        return 2
+    fi
+    check_user_cache "$pip_cache" || return "$?"
+
+    for subdir in http http-v2 wheels; do
+        if [[ -e $pip_cache/$subdir || -L $pip_cache/$subdir ]]; then
+            check_user_cache "$pip_cache/$subdir" || return "$?"
+            directories+=("$pip_cache/$subdir")
+        fi
+    done
+    if (( ${#directories[@]} == 0 )); then
+        printf '    No HTTP or wheel caches found.\n'
+        return 2
+    fi
+
+    if [[ $mode == preview ]]; then
+        for subdir in "${directories[@]}"; do
+            show_directory_size "$subdir" || return 1
+        done
+        printf '    pip may need to download packages again for future installs.\n'
+    else
+        python3 -I -m pip --disable-pip-version-check --cache-dir "$pip_cache" cache purge || return 1
+    fi
+}
+
+prune_package_archives() {
+    local mode=$1 versions=$2 dir
+    shift 2
+    local -a args=() partials
+    for dir; do
+        partials=("$dir"/*.pkg.tar*.part)
+        if (( ${#partials[@]} )); then
+            printf '    Skipping %q while partial package downloads are present.\n' "$dir"
+        else
+            args+=(--cachedir "$dir")
+            if [[ $mode == preview && ! -w $dir ]]; then
+                printf '    Cleaning %q may request sudo after confirmation.\n' "$dir"
+            fi
+        fi
+    done
+    (( ${#args[@]} )) || return 2
+
+    if [[ $mode == preview ]]; then
+        if (( versions == 0 )); then
+            printf '    This clears cached copies used for offline reinstalls and downgrades.\n'
+            printf '    Installed packages stay in place.\n'
+        fi
+        paccache --dryrun --keep "$versions" --nocolor "${args[@]}" || return 1
+    else
+        paccache --remove --keep "$versions" --nocolor "${args[@]}" || return 1
+    fi
+}
+
+clean_yay() {
+    local mode=$1 versions=${2:-$keep_versions} dir yay_cache="$cache_home/yay"
+    local -a directories=()
+    if [[ $mode == preview ]]; then
+        printf '\nyay package archives (keep %s versions)\n' "$versions"
+    fi
+    have_command paccache || return "$?"
+    check_user_cache "$yay_cache" || return "$?"
+    for dir in "$yay_cache"/*; do
+        if [[ -d $dir && ! -L $dir && -O $dir && -w $dir ]]; then
+            directories+=("$dir")
+        fi
+    done
+    if (( ${#directories[@]} == 0 )); then
+        printf '    No writable yay package cache directories found.\n'
+        return 2
+    fi
+    prune_package_archives "$mode" "$versions" "${directories[@]}"
+}
+
+clean_pacman() {
+    local mode=$1 versions=${2:-$keep_versions} db cache_dirs dir resolved
+    local -a directories=()
+    if [[ $mode == preview ]]; then
+        printf '\npacman package archives (keep %s versions)\n' "$versions"
+    fi
+    have_command paccache || return "$?"
+    have_command pacman-conf || return "$?"
+    db=$(pacman-conf DBPath) || return 1
+    [[ $db == /* ]] || return 1
+    if [[ -e ${db%/}/db.lck || -L ${db%/}/db.lck ]]; then
+        printf '    Skipping because the pacman database is locked.\n'
+        return 2
+    fi
+    cache_dirs=$(pacman-conf CacheDir) || return 1
+    while IFS= read -r dir; do
+        dir=${dir%/}
+        [[ $dir == /* && -d $dir ]] || continue
+        resolved=$(realpath -e -- "$dir") || return 1
+        if [[ $dir != "$resolved" ]]; then
+            printf '    Skipping symlinked or noncanonical cache %q.\n' "$dir"
+            continue
+        fi
+        directories+=("$dir")
+    done <<< "$cache_dirs"
+
+    if (( ${#directories[@]} == 0 )); then
+        printf '    No usable pacman cache directories found.\n'
+        return 2
+    fi
+    prune_package_archives "$mode" "$versions" "${directories[@]}"
+}
+
+clear_yay_archives() {
+    clean_yay "$1" 0
+}
+
+clear_pacman_archives() {
+    clean_pacman "$1" 0
+}
+
+clean_journal() {
+    local mode=$1
+    if [[ $mode == preview ]]; then printf '\nArchived system journal\n'; fi
+    have_command journalctl || return "$?"
+    have_command sudo || return "$?"
+    if [[ $mode == preview ]]; then
+        journalctl --disk-usage || return 1
+        printf '    This shows total visible journal use. Only archived journals older than %s days are eligible.\n' "$max_age_days"
+        printf '    Older logs will be permanently deleted. This action uses sudo.\n'
+    else
+        sudo -- /usr/bin/journalctl "--vacuum-time=${max_age_days}days" || return 1
+    fi
+}
+
+review_cleanup() {
+    local mode=$1 action reply status=0
+    shift
+    local -a ready=()
+    for action; do
+        "$action" preview
+        case $? in
+            0) ready+=("$action") ;;
+            2) ;;
+            *) printf '    Could not complete the preview.\n' >&2
+               status=1 ;;
+        esac
+    done
+    if [[ $mode == preview ]] || (( ${#ready[@]} == 0 )); then
+        return "$status"
+    fi
+
+    printf '\n'
+    if ! read -rp 'Apply the cleanup shown above? [y/N] ' reply ||
+        [[ $reply != [yY] && $reply != [yY][eE][sS] ]]; then
+        return "$status"
+    fi
+
+    for action in "${ready[@]}"; do
+        "$action" apply
+        case $? in
+            0|2) ;;
+            *) printf '    Cleanup failed. Some files may already have been removed.\n' >&2
+               status=1 ;;
+        esac
+    done
+    return "$status"
+}
+
+print_menu_items() {
+    local number
+    for number; do
+        printf '  %2d)  %s\n' "$number" "${menu_labels[number]}"
+    done
+}
+
+print_home_usage() {
+    local width=$1 usage percent avail bar
+    usage=$(LC_ALL=C df -h --output=pcent,avail -- "$home_dir" 2>/dev/null) || return 1
+    read -r percent avail <<< "${usage##*$'\n'}"
+    percent=${percent%\%}
+    [[ $percent =~ ^[0-9]+$ ]] || return 1
+    bar=$(usage_bar "$percent" "$width")
+    if (( width < 10 )); then
+        printf '  Home %s %s%% %s free\n' "$bar" "$percent" "$avail"
+    else
+        printf '  Home storage  %s  %s%% used  %s free\n' "$bar" "$percent" "$avail"
+    fi
+}
+
+print_interactive_header() {
+    local rows=${1:-0} columns=${2:-0} bar_width=8
+    if (( rows >= 20 && columns >= 62 )); then
+        cat <<'EOF'
+   ____ _     _____    _    _   _       __  __ _____
+  / ___| |   | ____|  / \  | \ | |     |  \/  | ____|
+ | |   | |   |  _|   / _ \ |  \| |_____| |\/| |  _|
+ | |___| |___| |___ / ___ \| |\  |_____| |  | | |___
+  \____|_____|_____/_/   \_\_| \_|     |_|  |_|_____|
+
+  Arch Linux cache and storage
+EOF
+    else
+        printf '\n  clean-me | Arch Linux\n'
+    fi
+    if (( columns >= 60 )); then
+        bar_width=20
+    fi
+    print_home_usage "$bar_width" || printf '  Home storage unavailable\n'
+    if (( columns >= 48 )); then
+        printf '\n  Up/Down move | Enter select | Esc exit\n'
+    else
+        printf '\n  Up/Down | Enter | Esc\n'
+    fi
+}
+
+pick_menu_item() {
+    local rows columns
+    local -a colors=(--color=border:cyan,pointer:cyan)
+    if [[ -n ${NO_COLOR-} ]]; then colors=(--color=bw); fi
+    read -r rows columns < <(stty size 2>/dev/null) || :
+    export -f print_interactive_header print_home_usage usage_bar
+
+    FZF_DEFAULT_OPTS= FZF_DEFAULT_OPTS_FILE= home_dir="$home_dir" fzf \
+        --layout=reverse --no-sort --no-unicode --border=sharp \
+        --border-label=' clean-me ' --padding=0,1 --info=inline-right \
+        --pointer='>' --prompt=' Filter > ' --header-first \
+        --with-shell='bash -c' \
+        --bind 'resize:transform-header:print_interactive_header "$FZF_LINES" "$FZF_COLUMNS"' \
+        --header="$(print_interactive_header "$rows" "$columns")" "${colors[@]}" \
+        <<< "$(print_menu_items {1..13} 0)"
+}
+
+print_numbered_menu() {
+    printf '\nclean-me | Arch Linux cache and storage\n\n  Cleanup\n'
+    print_menu_items {1..9}
+    printf '\n  Storage\n'
+    print_menu_items 10 11
+    printf '\n  Clear package archives\n'
+    print_menu_items 12 13
+    printf '\n'
+    print_menu_items 0
+    printf '\n'
+}
+
+usage() {
+    cat <<'EOF'
+Usage: clean-me [--dry-run | --help]
+
+Run as your regular user. Each menu action previews its scope
+and asks for confirmation before removing anything.
+
+--dry-run  Preview routine cleanup (desktop caches, npm logs, and package archives).
+--help     Show this help.
+EOF
+}
+
+if (( $# > 1 )); then
+    usage >&2
+    exit 2
+fi
+case ${1-} in
+    --help|-h) usage; exit 0 ;;
+    --dry-run|'') ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+if (( EUID == 0 )); then
+    printf 'Run clean-me as your regular user. It requests sudo only for system cleanup.\n' >&2
+    exit 1
+fi
+if [[ ${HOME-} != /* ]] || ! home_dir=$(realpath -e -- "$HOME") ||
+    [[ $home_dir == / || ! -d $home_dir || ! -O $home_dir ]]; then
+    printf 'Expected an absolute, user-owned home directory.\n' >&2
+    exit 1
+fi
+
+cache_home=${XDG_CACHE_HOME:-$home_dir/.cache}
+[[ $cache_home == /* ]] || cache_home="$home_dir/.cache"
+cache_home=${cache_home%/}
+npm_cache=${npm_config_cache:-${NPM_CONFIG_CACHE:-$home_dir/.npm}}
+npm_cache=${npm_cache%/}
+pip_cache=${PIP_CACHE_DIR:-$cache_home/pip}
+pip_cache=${pip_cache%/}
+gradle_home=${GRADLE_USER_HOME:-$home_dir/.gradle}
+gradle_home=${gradle_home%/}
+
+if [[ ${1-} == --dry-run ]]; then
+    review_cleanup preview "${routine[@]}"
+    exit "$?"
+fi
+
+status=0
+interactive_menu=0
+if [[ -t 0 && -t 1 && -n ${TERM-} && $TERM != dumb ]] && command -v fzf >/dev/null 2>&1; then
+    interactive_menu=1
+fi
+while true; do
+    if (( interactive_menu )); then
+        selection=$(pick_menu_item)
+        case $? in
+            0) choice=${selection%%)*}
+               choice=${choice// /} ;;
+            1|130) break ;;
+            *) interactive_menu=0
+               continue ;;
+        esac
+    else
+        print_numbered_menu
+        read -rp '  Choose [0-13] > ' choice || break
+    fi
+
+    case $choice in
+        1) review_cleanup confirm "${routine[@]}" || status=1 ;;
+        2) review_cleanup confirm clean_npm || status=1 ;;
+        3) review_cleanup confirm clean_pip || status=1 ;;
+        4) review_cleanup confirm clean_yay || status=1 ;;
+        5) review_cleanup confirm "${desktop_caches[@]}" || status=1 ;;
+        6) review_cleanup confirm clean_npm_logs || status=1 ;;
+        7) review_cleanup confirm clean_gradle || status=1 ;;
+        8) review_cleanup confirm clean_pacman || status=1 ;;
+        9) review_cleanup confirm clean_journal || status=1 ;;
+        10) show_cache_usage || status=1 ;;
+        11) show_system_storage || status=1 ;;
+        12) review_cleanup confirm clear_yay_archives || status=1 ;;
+        13) review_cleanup confirm clear_pacman_archives || status=1 ;;
+        0) break ;;
+        *) printf 'Choose a number from 0 to 13.\n'
+           continue ;;
+    esac
+    if [[ -t 0 && -t 1 && ( $interactive_menu == 1 || $choice == 10 || $choice == 11 ) ]]; then
+        printf '\n'
+        read -rp 'Press Enter to return to the menu. ' || break
+    fi
+done
+exit "$status"
