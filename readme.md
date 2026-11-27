@@ -7,13 +7,13 @@ I made this Bash script for my Arch Linux computer to clear old cache files and 
 From the parent directory, run the preview first.
 
 ```sh
-./clean-me/clean-me --dry-run
+./clean-me --dry-run
 ```
 
 Open the menu as your regular user.
 
 ```sh
-./clean-me/clean-me
+./clean-me
 ```
 
 Use the Up and Down arrows or Page Up and Page Down to scroll. Press Enter to open the selected action, type a name or number to filter the list, or press Esc to exit. The title shows used and available space on the filesystem that holds your home directory.
